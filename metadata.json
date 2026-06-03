@@ -1,0 +1,6 @@
+{
+  "name": "OBVSREC",
+  "description": "Entire screen and audio recorder with customizable countdowns, export formats, 4K resolution toggles, low latency optimization, and cloud sync options.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
