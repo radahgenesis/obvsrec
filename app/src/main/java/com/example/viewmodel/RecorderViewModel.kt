@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.content.Intent
 import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -87,6 +88,14 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
     private var audioMeterJob: Job? = null
     private var autosaveJob: Job? = null
 
+    private var pendingResultCode: Int = -1
+    private var pendingDataIntent: Intent? = null
+
+    fun setPendingCaptureData(resultCode: Int, data: Intent?) {
+        pendingResultCode = resultCode
+        pendingDataIntent = data
+    }
+
     // Mock generated media playback info
     private val _playingRecording = MutableStateFlow<Recording?>(null)
     val playingRecording: StateFlow<Recording?> = _playingRecording.asStateFlow()
@@ -156,6 +165,21 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
         _recordingState.value = RecordingState.RecordingActive(durationSeconds = 0, isPaused = false)
         startTimerAndAudioMeter()
         startAutosaveLoop()
+        
+        // Start the real ScreenRecordService if authorized
+        if (pendingResultCode != -1 && pendingDataIntent != null) {
+            val serviceIntent = Intent(getApplication(), com.example.service.ScreenRecordService::class.java).apply {
+                action = com.example.service.ScreenRecordService.ACTION_START
+                putExtra(com.example.service.ScreenRecordService.EXTRA_RESULT_CODE, pendingResultCode)
+                putExtra(com.example.service.ScreenRecordService.EXTRA_DATA_INTENT, pendingDataIntent)
+            }
+            try {
+                androidx.core.content.ContextCompat.startForegroundService(getApplication(), serviceIntent)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+
         Toast.makeText(getApplication(), "Recording started!", Toast.LENGTH_SHORT).show()
     }
 
@@ -222,10 +246,34 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
         autosaveJob?.cancel()
         _audioInputLevel.value = 0.0f
 
+        // Stop the real ScreenRecordService
+        try {
+            val serviceIntent = Intent(getApplication(), com.example.service.ScreenRecordService::class.java).apply {
+                action = com.example.service.ScreenRecordService.ACTION_STOP
+            }
+            getApplication<Application>().stopService(serviceIntent)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+
         if (duration < 1) {
             _recordingState.value = RecordingState.Idle
             clearAutosaveState()
+            
+            // Clean up any temp file if recording is discarded
+            try {
+                val baseDir = getApplication<Application>().getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES) ?: getApplication<Application>().filesDir
+                val tempFile = java.io.File(baseDir, "recording_temp.mp4")
+                if (tempFile.exists()) {
+                    tempFile.delete()
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+            
             Toast.makeText(getApplication(), "Recording discarded (too short)", Toast.LENGTH_SHORT).show()
+            pendingResultCode = -1
+            pendingDataIntent = null
             return
         }
 
@@ -254,7 +302,15 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
             val totalMb = (duration * multiplier * fpsBonus).coerceAtLeast(0.4f)
             val formattedSize = String.format(java.util.Locale.US, "%.1f MB", totalMb)
 
-            val videoPath = "/storage/emulated/0/Movies/ScreenRecorder/$formattedName"
+            val baseDir = getApplication<Application>().getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES) ?: getApplication<Application>().filesDir
+            if (!baseDir.exists()) {
+                baseDir.mkdirs()
+            }
+            val videoPath = java.io.File(baseDir, formattedName).absolutePath
+            val tempFile = java.io.File(baseDir, "recording_temp.mp4")
+            if (tempFile.exists()) {
+                tempFile.renameTo(java.io.File(videoPath))
+            }
 
             val isLinked = when (activeSettings.autoCloudSync) {
                 true -> activeSettings.isGoogleDriveLinked || activeSettings.isDropboxLinked
@@ -283,6 +339,10 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
 
             val savedRec = newRec.copy(id = insertId.toInt())
             Toast.makeText(getApplication(), "Saved $formattedName to local storage!", Toast.LENGTH_LONG).show()
+
+            // Reset pending authorization values
+            pendingResultCode = -1
+            pendingDataIntent = null
 
             // If auto cloud backup is configured, run the visual progress bar!
             if (isLinked) {

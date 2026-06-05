@@ -49,6 +49,18 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import kotlin.math.sin
 import kotlin.math.abs
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.media.projection.MediaProjectionManager
+import android.content.Context
+import android.app.Activity
+import androidx.core.content.ContextCompat
+import android.content.pm.PackageManager
+import androidx.compose.ui.viewinterop.AndroidView
+import android.widget.VideoView
+import android.widget.MediaController
+import android.app.Application
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -65,6 +77,59 @@ fun MainScreen(
 
     var selectedTab by remember { mutableStateOf(0) }
     var exportFormatDialogItem by remember { mutableStateOf<Recording?>(null) }
+
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+        onResult = { result ->
+            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                viewModel.setPendingCaptureData(result.resultCode, result.data)
+                viewModel.startRecordingFlow()
+            } else {
+                Toast.makeText(context, "Screen capture permission was declined.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    )
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+        onResult = { isGranted ->
+            if (isGranted) {
+                try {
+                    val mediaProjectionManager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    val intent = mediaProjectionManager.createScreenCaptureIntent()
+                    screenCaptureLauncher.launch(intent)
+                } catch (e: Exception) {
+                    Toast.makeText(context, "Failed to initiate screen capture request: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            } else {
+                Toast.makeText(context, "Audio permission is required for mic recording.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    )
+
+    val onStartCaptureClick = {
+        val hasAudioPermission = ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        
+        val needsAudio = settings.audioSource != "MUTE"
+        
+        if (needsAudio && !hasAudioPermission) {
+            audioPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+        } else {
+            try {
+                val mediaProjectionManager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val intent = mediaProjectionManager.createScreenCaptureIntent()
+                screenCaptureLauncher.launch(intent)
+            } catch (e: Exception) {
+                Toast.makeText(context, "Failed to start capture: ${e.message}", Toast.LENGTH_LONG).show()
+                e.printStackTrace()
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -183,7 +248,8 @@ fun MainScreen(
                         viewModel = viewModel,
                         recordingState = recordingState,
                         audioLevel = audioLevel,
-                        onNavigateToLibrary = { selectedTab = 1 }
+                        onNavigateToLibrary = { selectedTab = 1 },
+                        onStartCaptureClick = onStartCaptureClick
                     )
                     1 -> RecordingsHistoryTab(
                         recordings = recordings,
@@ -402,7 +468,8 @@ fun RecorderControlsTab(
     viewModel: RecorderViewModel,
     recordingState: RecordingState,
     audioLevel: Float,
-    onNavigateToLibrary: () -> Unit
+    onNavigateToLibrary: () -> Unit,
+    onStartCaptureClick: () -> Unit
 ) {
     val settings by viewModel.settings.collectAsState()
     val recordings by viewModel.recordings.collectAsState()
@@ -998,7 +1065,7 @@ fun RecorderControlsTab(
                                         .background(Color(0xFFEF4444), CircleShape)
                                         .border(BorderStroke(4.dp, Color.White), CircleShape)
                                         .clickable {
-                                            viewModel.startRecordingFlow()
+                                            onStartCaptureClick()
                                         }
                                         .shadow(elevation = 8.dp, shape = CircleShape)
                                         .testTag("action_capture_button"),
@@ -1941,6 +2008,12 @@ fun PlaybackDialog(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
+                // Check if a real movie file exists
+                val context = androidx.compose.ui.platform.LocalContext.current
+                val baseDir = context.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES) ?: context.filesDir
+                val realFile = File(baseDir, recording.fileName)
+                val hasRealFile = realFile.exists() && realFile.length() > 0
+
                 // High fidelity player screen viewport
                 Box(
                     modifier = Modifier
@@ -1949,44 +2022,64 @@ fun PlaybackDialog(
                         .background(Color.Black, RoundedCornerShape(8.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    // Pulsing dynamic canvas visual simulation representing a playing recording stream
-                    val pulseScale = rememberInfiniteTransition(label = "").animateFloat(
-                        initialValue = 0.95f,
-                        targetValue = 1.05f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(1500, easing = LinearEasing),
-                            repeatMode = RepeatMode.Reverse
-                        ), label = ""
-                    )
+                    if (hasRealFile) {
+                        AndroidView(
+                            factory = { ctx ->
+                                VideoView(ctx).apply {
+                                    setVideoPath(realFile.absolutePath)
+                                    val mc = MediaController(ctx)
+                                    mc.setAnchorView(this)
+                                    setMediaController(mc)
+                                    setOnPreparedListener { mp ->
+                                        mp.isLooping = true
+                                        start()
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(8.dp))
+                        )
+                    } else {
+                        // Pulsing dynamic canvas visual simulation representing a playing recording stream
+                        val pulseScale = rememberInfiniteTransition(label = "").animateFloat(
+                            initialValue = 0.95f,
+                            targetValue = 1.05f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(1500, easing = LinearEasing),
+                                repeatMode = RepeatMode.Reverse
+                            ), label = ""
+                        )
 
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .scale(pulseScale.value)
-                    ) {
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(Color.Blue.copy(alpha = 0.25f), Color.Transparent),
-                                center = Offset(size.width / 2, size.height / 2),
-                                radius = size.width * 0.45f
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .scale(pulseScale.value)
+                        ) {
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(Color.Blue.copy(alpha = 0.25f), Color.Transparent),
+                                    center = Offset(size.width / 2, size.height / 2),
+                                    radius = size.width * 0.45f
+                                )
                             )
-                        )
-                    }
+                        }
 
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            imageVector = if (isPlayingState) Icons.Default.RadioButtonChecked else Icons.Default.PlayArrow,
-                            contentDescription = "Playing Indicator",
-                            tint = if (isPlayingState) Color.Red else Color.White,
-                            modifier = Modifier.size(48.dp)
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = if (isPlayingState) "PLAYBACK IN PROGRESS..." else "REPLAY STILL TIMELINE",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelSmall,
-                            letterSpacing = 1.sp
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = if (isPlayingState) Icons.Default.RadioButtonChecked else Icons.Default.PlayArrow,
+                                contentDescription = "Playing Indicator",
+                                tint = if (isPlayingState) Color.Red else Color.White,
+                                modifier = Modifier.size(48.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = if (isPlayingState) "PLAYBACK IN PROGRESS..." else "REPLAY STILL TIMELINE",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                letterSpacing = 1.sp
+                            )
+                        }
                     }
                 }
 
